@@ -14,6 +14,9 @@ interface LobbyFormProps {
   readonly initialMessage?: string;
   readonly disabled?: boolean;
   readonly onCreate: (options: LobbyCreateOptions) => Promise<void>;
+  readonly onQuickPlay: (
+    options: Pick<LobbyCreateOptions, "nickname" | "gameId" | "maxPlayers">,
+  ) => Promise<void>;
   readonly onJoinCode: (code: string, nickname: string) => void;
 }
 
@@ -37,6 +40,7 @@ export function LobbyForm({
   initialMessage,
   disabled = false,
   onCreate,
+  onQuickPlay,
   onJoinCode,
 }: LobbyFormProps) {
   const games = listClientGames();
@@ -45,7 +49,8 @@ export function LobbyForm({
   const [playerCount, setPlayerCount] = useState(2);
   const [isPublic, setIsPublic] = useState(true);
   const [roomCode, setRoomCode] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"create" | "quick" | null>(null);
+  const busy = busyAction !== null;
   const [message, setMessage] = useState(initialMessage ?? "");
   const selectedGame = useMemo(() => getClientGame(gameId), [gameId]);
   const validationError = getLobbyValidationError(nickname, roomCode);
@@ -74,7 +79,7 @@ export function LobbyForm({
       setMessage(issue ?? "Select an available game.");
       return;
     }
-    setBusy(true);
+    setBusyAction("create");
     setMessage("");
     try {
       await onCreate({
@@ -86,7 +91,28 @@ export function LobbyForm({
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function submitQuickPlay() {
+    const issue = getLobbyValidationError(nickname, "");
+    if (issue !== null || selectedGame === undefined || disabled || busy) {
+      setMessage(issue ?? "Select an available game.");
+      return;
+    }
+    setBusyAction("quick");
+    setMessage("");
+    try {
+      await onQuickPlay({
+        nickname: nickname.trim(),
+        gameId: selectedGame.id,
+        maxPlayers: playerCount,
+      });
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyAction(null);
     }
   }
 
@@ -206,7 +232,21 @@ export function LobbyForm({
             selectedGame === undefined
           }
         >
-          {busy ? "Creating…" : "Create room"}
+          {busyAction === "create" ? "Creating…" : "Create room"}
+        </button>
+        <button
+          type="button"
+          className="mt-2 min-h-12 w-full rounded-xl border border-violet-200/30 px-5 font-black text-violet-100 hover:bg-violet-200/10 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-cyan-300"
+          disabled={
+            disabled ||
+            busy ||
+            nickname.trim().length === 0 ||
+            nickname.trim().length > 24 ||
+            selectedGame === undefined
+          }
+          onClick={() => void submitQuickPlay()}
+        >
+          {busyAction === "quick" ? "Finding players…" : "Quick Play"}
         </button>
       </form>
 

@@ -63,10 +63,20 @@ function TurnCountdown({ deadline }: { readonly deadline: number | null }) {
 function PlayerList({
   players,
   maxPlayers,
+  mySessionId,
 }: {
   readonly players: readonly RoomPlayer[];
   readonly maxPlayers: number;
+  readonly mySessionId: string | null;
 }) {
+  const [now, setNow] = useState(0);
+
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 3_000);
+    return () => clearInterval(timer);
+  }, []);
+
   const seated = players
     .filter((player) => player.seat !== null)
     .sort((left, right) => (left.seat ?? 0) - (right.seat ?? 0));
@@ -103,11 +113,23 @@ function PlayerList({
                 Host
               </span>
             )}
-            <span
-              className={`size-2 shrink-0 rounded-full ${player.connected ? "bg-emerald-300" : "bg-amber-300"}`}
-              aria-label={player.connected ? "Connected" : "Disconnected"}
-              title={player.connected ? "Connected" : "Disconnected"}
-            />
+            {player.sessionId === mySessionId && (
+              <span className="rounded-full bg-cyan-300/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-cyan-100">
+                You
+              </span>
+            )}
+            {(() => {
+              const connected =
+                player.connected &&
+                (now === 0 || now - player.lastSeen <= 15_000);
+              return (
+                <span
+                  className={`size-2 shrink-0 rounded-full ${connected ? "bg-emerald-300" : "bg-amber-300"}`}
+                  aria-label={connected ? "Connected" : "Disconnected"}
+                  title={connected ? "Connected" : "Disconnected"}
+                />
+              );
+            })()}
           </li>
         ))}
       </ul>
@@ -231,22 +253,36 @@ export function GameRoomShell({
           : `Room status: ${message.status}.`}
       </p>
 
-      <PlayerList players={message.players} maxPlayers={maxPlayers} />
+      <PlayerList
+        players={message.players}
+        maxPlayers={maxPlayers}
+        mySessionId={mySessionId}
+      />
 
       {message.status === "waiting" && (
         <section className="rounded-2xl border border-cyan-200/10 bg-slate-900/60 p-4 sm:p-6">
-          <h2 className="text-lg font-bold text-white">Waiting room</h2>
+          <h2 className="text-lg font-bold text-white">
+            {message.autoStart
+              ? `Waiting for players (${message.players.filter((player) => player.seat !== null).length}/${maxPlayers})…`
+              : "Waiting room"}
+          </h2>
           <p className="mt-1 text-sm text-slate-300">
-            Invite friends with room code{" "}
-            <strong className="font-mono tracking-widest text-cyan-200">
-              {roomCode}
-            </strong>
-            .
+            {message.autoStart ? (
+              "The game starts automatically when the room is full."
+            ) : (
+              <>
+                Invite friends with room code{" "}
+                <strong className="font-mono tracking-widest text-cyan-200">
+                  {roomCode}
+                </strong>
+                .
+              </>
+            )}
           </p>
           <p className="mt-2 text-xs text-slate-400" aria-live="polite">
             {inviteNotice}
           </p>
-          {isHost && (
+          {isHost && !message.autoStart && (
             <div className="mt-5">
               <button
                 type="button"
@@ -263,6 +299,13 @@ export function GameRoomShell({
               )}
             </div>
           )}
+          <button
+            type="button"
+            className="mt-4 min-h-11 rounded-xl border border-white/15 px-4 text-sm font-bold text-slate-200 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-cyan-300"
+            onClick={onBackToLobby}
+          >
+            {message.autoStart ? "Cancel matchmaking" : "Leave room"}
+          </button>
         </section>
       )}
 
@@ -274,13 +317,10 @@ export function GameRoomShell({
             </p>
             <TurnCountdown deadline={message.deadline} />
           </div>
-          {GameRenderer !== undefined &&
-          message.state !== null &&
-          myPlayer !== undefined &&
-          myPlayer.seat !== null ? (
+          {GameRenderer !== undefined && message.state !== null ? (
             <GameRenderer
               state={message.state}
-              mySeat={myPlayer.seat}
+              mySeat={myPlayer?.seat ?? 0}
               isMyTurn={isMyTurn}
               onMove={onMove}
             />

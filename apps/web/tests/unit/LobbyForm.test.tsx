@@ -11,7 +11,13 @@ describe("LobbyForm", () => {
 
   it("creates a room with validated form choices", async () => {
     const onCreate = vi.fn().mockResolvedValue(undefined);
-    render(<LobbyForm onCreate={onCreate} onJoinCode={vi.fn()} />);
+    render(
+      <LobbyForm
+        onCreate={onCreate}
+        onQuickPlay={vi.fn().mockResolvedValue(undefined)}
+        onJoinCode={vi.fn()}
+      />,
+    );
 
     fireEvent.change(screen.getByLabelText("Guest nickname"), {
       target: { value: "  Guest One  " },
@@ -30,10 +36,36 @@ describe("LobbyForm", () => {
     });
   });
 
+  it("starts Quick Play with the selected game and player count", async () => {
+    const onQuickPlay = vi.fn().mockResolvedValue(undefined);
+    render(
+      <LobbyForm
+        onCreate={vi.fn().mockResolvedValue(undefined)}
+        onQuickPlay={onQuickPlay}
+        onJoinCode={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Guest nickname"), {
+      target: { value: "Quick Guest" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "4 players" }));
+    fireEvent.click(screen.getByRole("button", { name: "Quick Play" }));
+
+    await waitFor(() => {
+      expect(onQuickPlay).toHaveBeenCalledWith({
+        nickname: "Quick Guest",
+        gameId: "wall-rush",
+        maxPlayers: 4,
+      });
+    });
+  });
+
   it("requires a valid five-character code before joining", () => {
     render(
       <LobbyForm
         onCreate={vi.fn().mockResolvedValue(undefined)}
+        onQuickPlay={vi.fn().mockResolvedValue(undefined)}
         onJoinCode={vi.fn()}
       />,
     );

@@ -51,12 +51,7 @@ export default function RoomPage() {
       window.localStorage.setItem(NICKNAME_KEY, name.trim());
       setNickname(name.trim());
       try {
-        await connection.joinRoom(
-          identifier,
-          name.trim(),
-          routeHints.gameId,
-          routeHints.maxPlayers,
-        );
+        await connection.joinRoom(identifier, name.trim());
       } catch {
         joinStarted.current = false;
       } finally {

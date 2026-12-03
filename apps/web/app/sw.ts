@@ -21,6 +21,7 @@ const serwist = new Serwist({
     {
       matcher: ({ request, url }) =>
         url.origin === self.location.origin &&
+        !url.pathname.startsWith("/api/") &&
         !url.pathname.startsWith("/rooms") &&
         url.pathname !== "/health" &&
         ["script", "style", "image", "font"].includes(request.destination),
@@ -33,7 +34,8 @@ const serwist = new Serwist({
       matcher: ({ request, url }) =>
         request.mode === "navigate" &&
         url.origin === self.location.origin &&
-        !url.pathname.startsWith("/rooms"),
+        !url.pathname.startsWith("/api/") &&
+        (url.pathname === "/" || url.pathname === "/offline"),
       handler: new NetworkFirst({
         cacheName: "game-hub-pages",
         networkTimeoutSeconds: 3,

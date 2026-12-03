@@ -6,8 +6,31 @@ import {
   type WallRushMove,
   type WallRushState,
 } from "@game-hub/engine";
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
 import type { GameRendererProps } from "../../lib/game-registry";
+import {
+  boardExtent,
+  boardPadding,
+  boardViewSize,
+  cellCenter,
+  cellRect,
+  gutter,
+  wallCenter,
+  wallRect,
+} from "./board-layout";
+import {
+  engineToView,
+  engineWallToView,
+  rotationForSeat,
+  viewToEngine,
+  viewWallToEngine,
+} from "./coordinate-transform";
 import {
   getLegalPawnMoves,
   selectWall,
@@ -18,13 +41,19 @@ import {
 
 const PLAYER_COLORS = ["#f3b84b", "#45a4d5", "#a57be8", "#24b8a5"] as const;
 const DEFAULT_BOARD_SIZE = 9;
-const CELL_SIZE = 100;
+const SLOT_HIT_SIZE = 72;
 
 interface LooseWallRushState {
   config: { boardSize: number; goalMode: "opposite-edge" | "center" };
   players: { position: Position; wallsRemaining: number }[];
   walls: { row: number; col: number; orientation: WallOrientation }[];
   currentPlayer: number;
+}
+
+interface WallPreview {
+  readonly wall: SelectedWall;
+  readonly ok: boolean;
+  readonly reason: string | null;
 }
 
 function isWallRushState(value: unknown): value is WallRushState {
@@ -64,35 +93,29 @@ function playerColor(index: number): string {
   return PLAYER_COLORS[index] ?? PLAYER_COLORS[0];
 }
 
-function wallCoordinates(wall: {
-  row: number;
-  col: number;
-  orientation: WallOrientation;
-}): { x1: number; y1: number; x2: number; y2: number } {
-  if (wall.orientation === "horizontal") {
-    return {
-      x1: wall.col * CELL_SIZE + CELL_SIZE / 2,
-      y1: (wall.row + 1) * CELL_SIZE,
-      x2: (wall.col + 2) * CELL_SIZE + CELL_SIZE / 2,
-      y2: (wall.row + 1) * CELL_SIZE,
-    };
-  }
-  return {
-    x1: (wall.col + 1) * CELL_SIZE,
-    y1: wall.row * CELL_SIZE + CELL_SIZE / 2,
-    x2: (wall.col + 1) * CELL_SIZE,
-    y2: (wall.row + 2) * CELL_SIZE + CELL_SIZE / 2,
-  };
+function WallShape({
+  wall,
+  fill,
+  opacity = 1,
+}: {
+  readonly wall: SelectedWall;
+  readonly fill: string;
+  readonly opacity?: number;
+}) {
+  const rect = wallRect(wall);
+  return (
+    <rect
+      {...rect}
+      rx={gutter / 2}
+      fill={fill}
+      opacity={opacity}
+      pointerEvents="none"
+    />
+  );
 }
 
-function wallHitCenter(
-  row: number,
-  col: number,
-  orientation: WallOrientation,
-): { x: number; y: number } {
-  return orientation === "horizontal"
-    ? { x: (col + 1) * CELL_SIZE + CELL_SIZE / 2, y: (row + 1) * CELL_SIZE }
-    : { x: (col + 1) * CELL_SIZE, y: (row + 1) * CELL_SIZE + CELL_SIZE / 2 };
+function wallReason(result: ReturnType<typeof wallPlacementResult>): string {
+  return result.ok ? "" : shortWallReason(result.reason);
 }
 
 export function WallRushRenderer({
@@ -105,9 +128,17 @@ export function WallRushRenderer({
   const [mode, setMode] = useState<"move" | "wall">("move");
   const [orientation, setOrientation] = useState<WallOrientation>("horizontal");
   const [selectedWall, setSelectedWall] = useState<SelectedWall | null>(null);
+  const [dragPreview, setDragPreview] = useState<WallPreview | null>(null);
   const [wallHint, setWallHint] = useState("");
+  const [confirmBeforePlace, setConfirmBeforePlace] = useState(false);
   const previousPositions = useRef<readonly Position[]>([]);
+  const boardRef = useRef<SVGSVGElement>(null);
+  const dragPointerId = useRef<number | null>(null);
   const [lastMove, setLastMove] = useState<Position | null>(null);
+
+  useEffect(() => {
+    setConfirmBeforePlace(window.matchMedia("(pointer: coarse)").matches);
+  }, []);
 
   useEffect(() => {
     if (state === null) {
@@ -137,35 +168,55 @@ export function WallRushRenderer({
 
   const gameState = state;
   const boardSize = gameState.config.boardSize || DEFAULT_BOARD_SIZE;
-  const side = boardSize * CELL_SIZE;
+  const viewSize = boardViewSize(boardSize);
+  const extent = boardExtent(boardSize);
+  const rotation = rotationForSeat(mySeat, gameState.players.length);
   const legalMoves = isMyTurn ? getLegalPawnMoves(gameState, mySeat) : [];
   const selectedWallResult =
     selectedWall === null
       ? null
       : wallPlacementResult(gameState, mySeat, selectedWall);
+  const selectedViewWall =
+    selectedWall === null
+      ? null
+      : engineWallToView(selectedWall, boardSize, rotation);
+  const myWalls = gameState.players[mySeat]?.wallsRemaining ?? 0;
 
   function chooseMode(nextMode: "move" | "wall"): void {
     setMode(nextMode);
     setSelectedWall(null);
+    setDragPreview(null);
     setWallHint("");
   }
 
-  function chooseOrientation(nextOrientation: WallOrientation): void {
+  function setViewOrientation(nextOrientation: WallOrientation): void {
     setOrientation(nextOrientation);
-    setSelectedWall((current) =>
-      current === null ? null : { ...current, orientation: nextOrientation },
-    );
-    setWallHint("");
+    if (selectedViewWall !== null) {
+      const next = viewWallToEngine(
+        { ...selectedViewWall, orientation: nextOrientation },
+        boardSize,
+        rotation,
+      );
+      setSelectedWall(next);
+      const result = wallPlacementResult(gameState, mySeat, next);
+      setWallHint(result.ok ? "Wall can be placed here." : wallReason(result));
+    }
   }
 
-  function chooseWall(row: number, col: number): void {
-    const next = selectWall(selectedWall, row, col, orientation);
-    setSelectedWall(next);
-    setOrientation(next.orientation);
-    const result = wallPlacementResult(gameState, mySeat, next);
-    setWallHint(
-      result.ok ? "Wall can be placed here." : shortWallReason(result.reason),
+  function chooseWall(viewRow: number, viewCol: number): void {
+    const candidateView = { row: viewRow, col: viewCol, orientation };
+    const selectedView = selectedWall === null ? null : selectedViewWall;
+    const nextView = selectWall(
+      selectedView,
+      viewRow,
+      viewCol,
+      candidateView.orientation,
     );
+    setOrientation(nextView.orientation);
+    const next = viewWallToEngine(nextView, boardSize, rotation);
+    setSelectedWall(next);
+    const result = wallPlacementResult(gameState, mySeat, next);
+    setWallHint(result.ok ? "Wall can be placed here." : wallReason(result));
   }
 
   function confirmWall(): void {
@@ -173,10 +224,132 @@ export function WallRushRenderer({
       const move: WallRushMove = { type: "wall", ...selectedWall };
       onMove(move);
       setSelectedWall(null);
+      setDragPreview(null);
       setWallHint("");
-      chooseMode("move");
+      setMode("move");
     }
   }
+
+  function nearestWall(point: { readonly x: number; readonly y: number }) {
+    if (
+      point.x < boardPadding ||
+      point.y < boardPadding ||
+      point.x > boardPadding + extent ||
+      point.y > boardPadding + extent
+    ) {
+      return null;
+    }
+    let nearest: {
+      readonly wall: SelectedWall;
+      readonly distance: number;
+    } | null = null;
+    for (let row = 0; row < boardSize - 1; row += 1) {
+      for (let col = 0; col < boardSize - 1; col += 1) {
+        const otherOrientation: WallOrientation =
+          orientation === "horizontal" ? "vertical" : "horizontal";
+        for (const viewOrientation of [orientation, otherOrientation]) {
+          const wall = viewWallToEngine(
+            { row, col, orientation: viewOrientation },
+            boardSize,
+            rotation,
+          );
+          const center = wallCenter({ row, col, orientation: viewOrientation });
+          const distance = Math.hypot(point.x - center.x, point.y - center.y);
+          if (nearest === null || distance < nearest.distance) {
+            nearest = { wall, distance };
+          }
+        }
+      }
+    }
+    if (nearest === null || nearest.distance > SLOT_HIT_SIZE * 1.8) {
+      return null;
+    }
+    const result = wallPlacementResult(gameState, mySeat, nearest.wall);
+    return {
+      wall: nearest.wall,
+      ok: result.ok,
+      reason: result.ok ? null : shortWallReason(result.reason),
+    } satisfies WallPreview;
+  }
+
+  function pointerBoardPoint(event: PointerEvent<HTMLButtonElement>) {
+    const board = boardRef.current;
+    if (board === null) {
+      return null;
+    }
+    const bounds = board.getBoundingClientRect();
+    if (bounds.width === 0) {
+      return null;
+    }
+    return {
+      x: ((event.clientX - bounds.left) / bounds.width) * viewSize,
+      y:
+        ((event.clientY - bounds.top) / bounds.height) * viewSize -
+        (event.pointerType === "touch" ? (48 / bounds.height) * viewSize : 0),
+    };
+  }
+
+  function updateDrag(event: PointerEvent<HTMLButtonElement>): void {
+    if (dragPointerId.current !== event.pointerId || !isMyTurn) {
+      return;
+    }
+    const point = pointerBoardPoint(event);
+    const preview = point === null ? null : nearestWall(point);
+    setDragPreview(preview);
+  }
+
+  function startDrag(event: PointerEvent<HTMLButtonElement>): void {
+    if (!isMyTurn || myWalls < 1) {
+      return;
+    }
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragPointerId.current = event.pointerId;
+    setMode("wall");
+    setSelectedWall(null);
+    setWallHint("");
+    updateDrag(event);
+  }
+
+  function finishDrag(
+    event: PointerEvent<HTMLButtonElement>,
+    cancelled = false,
+  ): void {
+    if (dragPointerId.current !== event.pointerId) {
+      return;
+    }
+    dragPointerId.current = null;
+    const point = cancelled ? null : pointerBoardPoint(event);
+    const preview = point === null ? null : nearestWall(point);
+    setDragPreview(null);
+    if (preview === null) {
+      setWallHint(cancelled ? "" : "Release over the board to place a wall.");
+      return;
+    }
+    if (!preview.ok) {
+      setWallHint(preview.reason ?? "That wall cannot be placed.");
+      return;
+    }
+    if (confirmBeforePlace) {
+      setSelectedWall(preview.wall);
+      setWallHint("Wall previewed. Confirm or cancel placement.");
+      return;
+    }
+    onMove({ type: "wall", ...preview.wall });
+    setMode("move");
+    setWallHint("");
+  }
+
+  function startPawnMove(to: Position): void {
+    onMove({ type: "move", to });
+    setSelectedWall(null);
+    setDragPreview(null);
+  }
+
+  const dragViewWall =
+    dragPreview === null
+      ? null
+      : engineWallToView(dragPreview.wall, boardSize, rotation);
 
   return (
     <section className="w-full" aria-label="WallRush game board">
@@ -207,9 +380,7 @@ export function WallRushRenderer({
                 : "text-slate-300 hover:bg-slate-800"
             }`}
             aria-pressed={mode === "wall"}
-            disabled={
-              !isMyTurn || gameState.players[mySeat]?.wallsRemaining === 0
-            }
+            disabled={!isMyTurn || myWalls === 0}
             onClick={() => chooseMode("wall")}
           >
             Wall
@@ -231,7 +402,8 @@ export function WallRushRenderer({
                     : "text-slate-300 hover:bg-slate-800"
                 }`}
                 aria-pressed={orientation === value}
-                onClick={() => chooseOrientation(value)}
+                disabled={!isMyTurn}
+                onClick={() => setViewOrientation(value)}
               >
                 {value}
               </button>
@@ -240,230 +412,311 @@ export function WallRushRenderer({
         )}
       </div>
 
-      <div className="relative mx-auto w-full max-w-[620px] overflow-hidden rounded-2xl border border-white/10 bg-slate-900 p-2 shadow-2xl shadow-black/30">
-        <svg
-          className="block h-auto w-full touch-manipulation"
-          viewBox={`0 0 ${side} ${side}`}
-          role="group"
-          aria-label={`${boardSize} by ${boardSize} WallRush board`}
-        >
-          {gameState.config.goalMode === "opposite-edge" ? (
-            <>
-              <rect
-                x="0"
-                y={0}
-                width={side}
-                height={CELL_SIZE}
-                fill="#45a4d5"
-                opacity="0.08"
-              />
-              <rect
-                x="0"
-                y={side - CELL_SIZE}
-                width={side}
-                height={CELL_SIZE}
-                fill="#f3b84b"
-                opacity="0.08"
-              />
-            </>
-          ) : (
+      <div className="flex flex-col items-center gap-3 md:flex-row md:items-end md:justify-center md:gap-4">
+        <div className="w-full max-w-[620px] overflow-hidden rounded-2xl border border-white/10 bg-slate-900 p-1 shadow-2xl shadow-black/30 sm:p-2">
+          <svg
+            ref={boardRef}
+            className="block h-auto w-full touch-none"
+            viewBox={`0 0 ${viewSize} ${viewSize}`}
+            role="group"
+            aria-label={`${boardSize} by ${boardSize} WallRush board`}
+          >
             <rect
-              x={Math.floor(boardSize / 2) * CELL_SIZE}
-              y={Math.floor(boardSize / 2) * CELL_SIZE}
-              width={CELL_SIZE}
-              height={CELL_SIZE}
-              rx="12"
-              fill="#a57be8"
-              opacity="0.25"
+              x={0}
+              y={0}
+              width={viewSize}
+              height={viewSize}
+              rx="24"
+              fill="#0b1220"
+              aria-hidden="true"
             />
-          )}
 
-          {Array.from({ length: boardSize + 1 }, (_, index) => (
-            <g key={`grid-${index}`} aria-hidden="true">
-              <line
-                x1={index * CELL_SIZE}
-                y1="0"
-                x2={index * CELL_SIZE}
-                y2={side}
-                stroke="#64748b"
-                strokeWidth="2"
-                opacity="0.42"
-              />
-              <line
-                x1="0"
-                y1={index * CELL_SIZE}
-                x2={side}
-                y2={index * CELL_SIZE}
-                stroke="#64748b"
-                strokeWidth="2"
-                opacity="0.42"
-              />
-            </g>
-          ))}
-
-          {gameState.walls.map((wall, index) => {
-            const coordinates = wallCoordinates(wall);
-            return (
-              <line
-                key={`wall-${index}`}
-                {...coordinates}
-                stroke={
-                  index === gameState.walls.length - 1 ? "#c4b5fd" : "#7c6db1"
-                }
-                strokeWidth="14"
-                strokeLinecap="round"
-              />
-            );
-          })}
-
-          {selectedWall !== null && (
-            <line
-              {...wallCoordinates(selectedWall)}
-              stroke={selectedWallResult?.ok === true ? "#67e8f9" : "#fb7185"}
-              strokeWidth="18"
-              strokeLinecap="round"
-              opacity="0.85"
-              pointerEvents="none"
-            />
-          )}
-
-          {mode === "move" &&
-            legalMoves.map(({ to }) => (
-              <g
-                key={`move-${to.row}-${to.col}`}
-                role="button"
-                tabIndex={0}
-                aria-label={`Move pawn to row ${to.row + 1} column ${to.col + 1}`}
-                className="cursor-pointer outline-none focus-visible:stroke-white"
-                onClick={() => onMove({ type: "move", to })}
-                onKeyDown={(event) =>
-                  onActivation(event, () => onMove({ type: "move", to }))
-                }
-              >
-                <circle
-                  cx={to.col * CELL_SIZE + CELL_SIZE / 2}
-                  cy={to.row * CELL_SIZE + CELL_SIZE / 2}
-                  r="30"
-                  fill="#67e8f9"
-                  opacity="0.38"
-                  stroke="#a5f3fc"
-                  strokeWidth="3"
-                  className="transition-opacity duration-200 hover:opacity-75"
-                />
-              </g>
-            ))}
-
-          {mode === "wall" &&
-            isMyTurn &&
-            Array.from({ length: boardSize - 1 }, (_, row) =>
-              Array.from({ length: boardSize - 1 }, (_, col) => {
-                const candidate = { row, col, orientation };
-                const validation = wallPlacementResult(
-                  gameState,
-                  mySeat,
-                  candidate,
+            {Array.from({ length: boardSize }, (_, row) =>
+              Array.from({ length: boardSize }, (_, col) => {
+                const engineCell = viewToEngine(
+                  { row, col },
+                  boardSize,
+                  rotation,
                 );
-                const center = wallHitCenter(row, col, orientation);
-                const chosen =
-                  selectedWall?.row === row &&
-                  selectedWall.col === col &&
-                  selectedWall.orientation === orientation;
-                const label = validation.ok
-                  ? `Place ${orientation} wall at row ${row + 1} column ${col + 1}`
-                  : `${shortWallReason(validation.reason)} at row ${row + 1} column ${col + 1}`;
-
+                const rect = cellRect(row, col);
+                const centerMode = gameState.config.goalMode === "center";
+                const isCenter =
+                  centerMode &&
+                  engineCell.row === Math.floor(boardSize / 2) &&
+                  engineCell.col === Math.floor(boardSize / 2);
+                const goalSeat =
+                  !centerMode && engineCell.row === boardSize - 1
+                    ? 0
+                    : !centerMode && engineCell.row === 0
+                      ? 1
+                      : null;
                 return (
-                  <g
-                    key={`wall-slot-${row}-${col}`}
-                    role="button"
-                    tabIndex={validation.ok ? 0 : -1}
-                    aria-label={label}
-                    aria-disabled={!validation.ok}
-                    className={
-                      validation.ok
-                        ? "cursor-pointer outline-none focus-visible:stroke-white"
-                        : "cursor-not-allowed"
+                  <rect
+                    key={`cell-${row}-${col}`}
+                    {...rect}
+                    rx="8"
+                    fill={
+                      isCenter
+                        ? "#a57be8"
+                        : goalSeat === null
+                          ? "#172235"
+                          : playerColor(goalSeat)
                     }
-                    onClick={() => {
-                      if (validation.ok) {
-                        chooseWall(row, col);
-                      } else {
-                        setWallHint(shortWallReason(validation.reason));
-                      }
-                    }}
-                    onKeyDown={(event) => {
-                      if (validation.ok) {
-                        onActivation(event, () => chooseWall(row, col));
-                      }
-                    }}
-                  >
-                    <title>
-                      {validation.ok
-                        ? label
-                        : shortWallReason(validation.reason)}
-                    </title>
-                    <circle
-                      cx={center.x}
-                      cy={center.y}
-                      r="15"
-                      fill={
-                        chosen
-                          ? "#67e8f9"
-                          : validation.ok
-                            ? "#94a3b8"
-                            : "#475569"
-                      }
-                      opacity={chosen ? 0.9 : validation.ok ? 0.45 : 0.27}
-                      stroke={chosen ? "#cffafe" : "none"}
-                      strokeWidth="3"
-                    />
-                  </g>
+                    opacity={isCenter ? 0.3 : goalSeat === null ? 1 : 0.13}
+                    pointerEvents="none"
+                  />
                 );
               }),
             )}
 
-          {lastMove !== null && (
-            <circle
-              cx={lastMove.col * CELL_SIZE + CELL_SIZE / 2}
-              cy={lastMove.row * CELL_SIZE + CELL_SIZE / 2}
-              r="40"
-              fill="none"
-              stroke="#f8fafc"
-              strokeWidth="3"
-              strokeDasharray="5 6"
-              opacity="0.8"
-              pointerEvents="none"
-            />
-          )}
+            {gameState.walls.map((wall, index) => {
+              const viewWall = engineWallToView(wall, boardSize, rotation);
+              return (
+                <WallShape
+                  key={`wall-${index}`}
+                  wall={viewWall}
+                  fill={
+                    index === gameState.walls.length - 1 ? "#c4b5fd" : "#7c6db1"
+                  }
+                />
+              );
+            })}
 
-          {gameState.players.map((player, index) => (
-            <g
-              key={`pawn-${index}`}
-              aria-label={`Player ${index + 1} pawn`}
-              pointerEvents="none"
-            >
-              <circle
-                cx={player.position.col * CELL_SIZE + CELL_SIZE / 2}
-                cy={player.position.row * CELL_SIZE + CELL_SIZE / 2}
-                r="29"
-                fill={playerColor(index)}
-                stroke="#0f172a"
-                strokeWidth="6"
-                className="transition-[cx,cy] duration-300 ease-out"
+            {selectedViewWall !== null && (
+              <WallShape
+                wall={selectedViewWall}
+                fill={selectedWallResult?.ok === true ? "#67e8f9" : "#fb7185"}
+                opacity={0.9}
               />
-              <text
-                x={player.position.col * CELL_SIZE + CELL_SIZE / 2}
-                y={player.position.row * CELL_SIZE + CELL_SIZE / 2 + 7}
-                textAnchor="middle"
-                fontSize="22"
-                fontWeight="800"
-                fill="#0f172a"
-              >
-                {index + 1}
-              </text>
-            </g>
-          ))}
-        </svg>
+            )}
+
+            {dragViewWall !== null && (
+              <WallShape
+                wall={dragViewWall}
+                fill={dragPreview?.ok === true ? "#4ade80" : "#fb7185"}
+                opacity={0.78}
+              />
+            )}
+
+            {mode === "move" &&
+              legalMoves.map(({ to }) => {
+                const viewCell = engineToView(to, boardSize, rotation);
+                const center = cellCenter(viewCell.row, viewCell.col);
+                return (
+                  <g
+                    key={`move-${to.row}-${to.col}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Move pawn to row ${to.row + 1} column ${to.col + 1}`}
+                    className="cursor-pointer outline-none"
+                    onClick={() => startPawnMove(to)}
+                    onKeyDown={(event) =>
+                      onActivation(event, () => startPawnMove(to))
+                    }
+                  >
+                    <rect
+                      x={center.x - SLOT_HIT_SIZE / 2}
+                      y={center.y - SLOT_HIT_SIZE / 2}
+                      width={SLOT_HIT_SIZE}
+                      height={SLOT_HIT_SIZE}
+                      fill="transparent"
+                      className="focus-visible:stroke-white"
+                      strokeWidth="4"
+                    />
+                    <circle
+                      cx={center.x}
+                      cy={center.y}
+                      r="24"
+                      fill="#67e8f9"
+                      opacity="0.5"
+                      stroke="#a5f3fc"
+                      strokeWidth="3"
+                      className="transition-opacity duration-200 hover:opacity-90"
+                      pointerEvents="none"
+                    />
+                  </g>
+                );
+              })}
+
+            {mode === "wall" &&
+              isMyTurn &&
+              Array.from({ length: boardSize - 1 }, (_, row) =>
+                Array.from({ length: boardSize - 1 }, (_, col) => {
+                  const viewCandidate = { row, col, orientation };
+                  const candidate = viewWallToEngine(
+                    viewCandidate,
+                    boardSize,
+                    rotation,
+                  );
+                  const validation = wallPlacementResult(
+                    gameState,
+                    mySeat,
+                    candidate,
+                  );
+                  const center = wallCenter(viewCandidate);
+                  const chosen =
+                    selectedViewWall?.row === row &&
+                    selectedViewWall.col === col &&
+                    selectedViewWall.orientation === orientation;
+                  const label = validation.ok
+                    ? `Place ${orientation} wall at row ${row + 1} column ${col + 1}`
+                    : `${shortWallReason(validation.reason)} at row ${row + 1} column ${col + 1}`;
+
+                  return (
+                    <g
+                      key={`wall-slot-${row}-${col}`}
+                      role="button"
+                      tabIndex={validation.ok ? 0 : -1}
+                      aria-label={label}
+                      aria-disabled={!validation.ok}
+                      className={
+                        validation.ok
+                          ? "cursor-pointer outline-none"
+                          : "cursor-not-allowed"
+                      }
+                      onClick={() => {
+                        if (validation.ok) {
+                          chooseWall(row, col);
+                        } else {
+                          setWallHint(shortWallReason(validation.reason));
+                        }
+                      }}
+                      onKeyDown={(event) => {
+                        if (validation.ok) {
+                          onActivation(event, () => chooseWall(row, col));
+                        }
+                      }}
+                    >
+                      <title>{label}</title>
+                      <rect
+                        x={center.x - SLOT_HIT_SIZE / 2}
+                        y={center.y - SLOT_HIT_SIZE / 2}
+                        width={SLOT_HIT_SIZE}
+                        height={SLOT_HIT_SIZE}
+                        rx="10"
+                        fill={chosen ? "#67e8f9" : "#94a3b8"}
+                        opacity={chosen ? 0.16 : validation.ok ? 0.05 : 0.025}
+                        stroke={chosen ? "#cffafe" : "none"}
+                        strokeWidth="3"
+                        className="focus-visible:opacity-30"
+                      />
+                      <circle
+                        cx={center.x}
+                        cy={center.y}
+                        r="8"
+                        fill={
+                          chosen
+                            ? "#67e8f9"
+                            : validation.ok
+                              ? "#cbd5e1"
+                              : "#fb7185"
+                        }
+                        opacity={chosen ? 0.95 : validation.ok ? 0.55 : 0.4}
+                        pointerEvents="none"
+                      />
+                    </g>
+                  );
+                }),
+              )}
+
+            {lastMove !== null &&
+              (() => {
+                const viewCell = engineToView(lastMove, boardSize, rotation);
+                const center = cellCenter(viewCell.row, viewCell.col);
+                return (
+                  <circle
+                    cx={center.x}
+                    cy={center.y}
+                    r="34"
+                    fill="none"
+                    stroke="#f8fafc"
+                    strokeWidth="3"
+                    strokeDasharray="5 6"
+                    opacity="0.8"
+                    pointerEvents="none"
+                  />
+                );
+              })()}
+
+            {gameState.players.map((player, index) => {
+              const viewCell = engineToView(
+                player.position,
+                boardSize,
+                rotation,
+              );
+              const center = cellCenter(viewCell.row, viewCell.col);
+              return (
+                <g
+                  key={`pawn-${index}`}
+                  aria-label={`Player ${index + 1} pawn${index === mySeat ? ", you" : ""}`}
+                  pointerEvents="none"
+                >
+                  <circle
+                    cx={center.x}
+                    cy={center.y}
+                    r="25"
+                    fill={playerColor(index)}
+                    stroke={index === mySeat ? "#ffffff" : "#0f172a"}
+                    strokeWidth={index === mySeat ? 7 : 5}
+                    className="transition-[cx,cy] duration-300 ease-out"
+                  />
+                  <text
+                    x={center.x}
+                    y={center.y + 7}
+                    textAnchor="middle"
+                    fontSize="22"
+                    fontWeight="800"
+                    fill="#0f172a"
+                  >
+                    {index + 1}
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+
+        <div className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/10 bg-slate-900 px-3 py-2 md:w-24 md:flex-col md:justify-end md:py-3">
+          <div className="text-sm font-bold text-white">
+            Your walls
+            <span className="ml-2 tabular-nums text-cyan-100">{myWalls}</span>
+          </div>
+          <button
+            type="button"
+            aria-label={`Drag a wall onto the board. ${myWalls} remaining`}
+            title="Drag onto the board, or click for keyboard placement"
+            disabled={!isMyTurn || myWalls < 1}
+            onClick={() => {
+              if (isMyTurn && myWalls > 0) {
+                setMode("wall");
+                setWallHint("Choose a wall slot, then confirm or cancel.");
+              }
+            }}
+            onPointerDown={startDrag}
+            onPointerMove={updateDrag}
+            onPointerUp={(event) => finishDrag(event)}
+            onPointerCancel={(event) => finishDrag(event, true)}
+            className="touch-none select-none rounded-lg border border-violet-200/30 bg-violet-300/10 px-4 py-3 text-xl font-black text-violet-100 hover:bg-violet-300/20 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-cyan-300"
+          >
+            <span aria-hidden="true">▰</span>
+            <span className="sr-only"> wall stack</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-wrap gap-2" aria-label="Remaining walls">
+        {gameState.players.map((player, index) => (
+          <span
+            key={`walls-${index}`}
+            className="rounded-full border border-white/10 bg-slate-900 px-3 py-1 text-xs text-slate-200"
+          >
+            <span className="font-bold" style={{ color: playerColor(index) }}>
+              Player {index + 1}
+              {index === mySeat ? " (you)" : ""}
+            </span>
+            : {player.wallsRemaining} walls
+          </span>
+        ))}
       </div>
 
       <div className="mt-3 flex min-h-12 flex-wrap items-center justify-between gap-2">
@@ -471,33 +724,49 @@ export function WallRushRenderer({
           {!isMyTurn
             ? "Board input is disabled until your turn."
             : mode === "wall"
-              ? wallHint || "Choose a wall slot, then confirm or cancel."
-              : "Tap a highlighted cell to move your pawn."}
+              ? wallHint || "Drag a wall or choose a slot to place it."
+              : "Tap a highlighted cell to move your pawn. Drag a wall stack to place a wall."}
         </p>
-        {mode === "wall" && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              className="rounded-lg border border-white/15 px-3 py-2 text-sm font-semibold text-slate-200 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-cyan-300"
-              onClick={() => {
-                setSelectedWall(null);
-                setWallHint("");
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="rounded-lg bg-cyan-300 px-3 py-2 text-sm font-bold text-slate-950 hover:bg-cyan-200 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-100"
-              disabled={!isMyTurn || selectedWallResult?.ok !== true}
-              onClick={confirmWall}
-            >
-              Confirm wall
-            </button>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {mode === "wall" && (
+            <label className="flex min-h-10 items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={confirmBeforePlace}
+                onChange={(event) =>
+                  setConfirmBeforePlace(event.target.checked)
+                }
+                className="size-4 accent-cyan-300"
+              />
+              Confirm before placing
+            </label>
+          )}
+          {mode === "wall" && (
+            <>
+              <button
+                type="button"
+                className="min-h-10 rounded-lg border border-white/15 px-3 py-2 text-sm font-semibold text-slate-200 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-cyan-300"
+                onClick={() => {
+                  setSelectedWall(null);
+                  setDragPreview(null);
+                  setWallHint("");
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="min-h-10 rounded-lg bg-cyan-300 px-3 py-2 text-sm font-bold text-slate-950 hover:bg-cyan-200 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-100"
+                disabled={!isMyTurn || selectedWallResult?.ok !== true}
+                onClick={confirmWall}
+              >
+                Confirm placement
+              </button>
+            </>
+          )}
+        </div>
       </div>
-      <p className="sr-only">
+      <p className="sr-only" aria-live="polite">
         {isMyTurn
           ? "It is your turn."
           : `It is player ${gameState.currentPlayer + 1}'s turn.`}

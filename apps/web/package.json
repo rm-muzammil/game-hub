@@ -7,18 +7,22 @@
     "dev": "next dev --hostname 0.0.0.0",
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
     "test": "vitest run && playwright test",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@colyseus/sdk": "^0.18.10",
     "@game-hub/engine": "workspace:*",
+    "@neondatabase/serverless": "^1.2.2",
+    "drizzle-orm": "^0.45.4",
     "next": "^16.4.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@playwright/test": "^1.65.1",
     "@serwist/turbopack": "^9.6.0",
     "@tailwindcss/postcss": "^4.3.5",
@@ -28,6 +32,7 @@
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
+    "drizzle-kit": "^0.31.11",
     "esbuild": "^0.27.7",
     "jsdom": "^26.1.0",
     "serwist": "^9.6.0",

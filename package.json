@@ -5,8 +5,9 @@
   "packageManager": "pnpm@11.5.0",
   "scripts": {
     "build": "pnpm -r build",
-    "dev:server": "pnpm --filter @game-hub/server dev",
     "dev:web": "pnpm --filter @game-hub/web dev",
+    "db:generate": "pnpm --filter @game-hub/web db:generate",
+    "db:migrate": "pnpm --filter @game-hub/web db:migrate",
     "format:check": "prettier --check .",
     "lint": "eslint .",
     "test": "pnpm -r test",

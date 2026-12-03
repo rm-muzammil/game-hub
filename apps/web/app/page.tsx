@@ -23,10 +23,19 @@ export default function LobbyPage() {
   async function createRoom(options: LobbyCreateOptions): Promise<void> {
     window.localStorage.setItem(NICKNAME_KEY, options.nickname);
     const reference = await connection.createRoom({
+      nickname: options.nickname,
       gameId: options.gameId,
       maxPlayers: options.maxPlayers,
       isPublic: options.isPublic,
     });
+    router.push(`/room/${encodeURIComponent(reference.code)}`);
+  }
+
+  async function quickPlay(
+    options: Pick<LobbyCreateOptions, "nickname" | "gameId" | "maxPlayers">,
+  ): Promise<void> {
+    window.localStorage.setItem(NICKNAME_KEY, options.nickname);
+    const reference = await connection.quickPlay(options);
     router.push(`/room/${encodeURIComponent(reference.code)}`);
   }
 
@@ -35,12 +44,12 @@ export default function LobbyPage() {
     router.push(`/room/${encodeURIComponent(code)}`);
   }
 
-  function joinPublicRoom(roomId: string, gameId: string, maxPlayers: number) {
+  function joinPublicRoom(code: string, gameId: string, maxPlayers: number) {
     const query = new URLSearchParams({
       gameId,
       maxPlayers: String(maxPlayers),
     });
-    router.push(`/room/${encodeURIComponent(roomId)}?${query.toString()}`);
+    router.push(`/room/${encodeURIComponent(code)}?${query.toString()}`);
   }
 
   return (
@@ -90,6 +99,7 @@ export default function LobbyPage() {
       <LobbyForm
         disabled={connection.connectionStatus !== "connected"}
         onCreate={createRoom}
+        onQuickPlay={quickPlay}
         onJoinCode={joinByCode}
       />
 
@@ -111,6 +121,11 @@ export default function LobbyPage() {
             online
           </p>
         </div>
+        {connection.lobby.recentPlayers.length > 0 && (
+          <p className="mt-2 text-xs text-slate-400">
+            Recently active: {connection.lobby.recentPlayers.join(", ")}
+          </p>
+        )}
         {connection.lobby.rooms.length === 0 ? (
           <p className="mt-5 rounded-xl border border-dashed border-slate-700 px-4 py-6 text-center text-sm text-slate-400">
             No public rooms yet. Create one and invite your friends.
@@ -135,7 +150,7 @@ export default function LobbyPage() {
                   type="button"
                   className="min-h-10 rounded-lg border border-cyan-200/30 px-4 text-sm font-bold text-cyan-100 hover:bg-cyan-200/10 focus-visible:outline-2 focus-visible:outline-cyan-300"
                   onClick={() =>
-                    joinPublicRoom(room.id, room.gameId, room.maxPlayers)
+                    joinPublicRoom(room.code, room.gameId, room.maxPlayers)
                   }
                 >
                   {room.status === "waiting" ? "Join" : "Watch"}

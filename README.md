@@ -1,13 +1,29 @@
 # Game Hub
 
-Game Hub is a multiplayer-games monorepo. `packages/engine` provides pure game
-rules behind a shared plugin interface, `apps/server` hosts generic Colyseus
-rooms, and `apps/web` is the installable Next.js PWA.
+Game Hub is a serverless multiplayer-games PWA. `packages/engine` contains pure
+game rules behind a shared plugin interface. `apps/web` is a Next.js App Router
+application deployed to Vercel; its route handlers store room state in Neon
+Postgres using Drizzle and Neon's HTTP driver. There are no WebSockets or
+long-running game servers. The former Colyseus server is preserved in
+[`archive/colyseus-server`](./archive/colyseus-server) and at the
+`colyseus-version` Git tag.
 
-## Local setup
+## Local development
+
+Install dependencies and configure a Neon database:
 
 ```sh
 pnpm install
+cp apps/web/.env.example apps/web/.env.local
+# Set DATABASE_URL in apps/web/.env.local and in the shell for Drizzle Kit:
+export DATABASE_URL='postgresql://user:password@host/database?sslmode=require'
+pnpm db:migrate
+pnpm dev:web
+```
+
+Open `http://localhost:3000`. To run the checks:
+
+```sh
 pnpm test
 pnpm typecheck
 pnpm lint
@@ -15,90 +31,97 @@ pnpm format:check
 pnpm build
 ```
 
-WallRush supports two-player opposite-edge and four-player center-goal games.
-The server stores game state as plain JSON and delegates all move validation,
-state transitions, win detection, and skipped turns to the registered game.
-Game plugins implement `skipTurn()` for the default timeout behavior and may
-provide `timeoutMove()` when they need a custom automatic move.
-`GameRoom.onAuth()` currently validates guest nicknames; replace that hook with
-server-side token verification when Supabase auth is added.
+The route-handler tests use an in-memory PGlite database and apply the checked-in
+Drizzle migration; they do not need a Neon account. The Playwright room-flow
+test mocks the HTTP API, while the route tests exercise the real database
+handlers.
 
-## Run the server
+## Neon and Vercel deployment
 
-Optionally copy `apps/server/.env.example` to `apps/server/.env` and adjust the
-port, allowed web origins, and timers. Then start the development server:
+1. Create a project in [Neon](https://neon.tech/) and copy its pooled PostgreSQL
+   connection string. Keep the SSL options Neon supplies.
+2. Set `DATABASE_URL` in `apps/web/.env.local` for local work. For deployment,
+   add the same variable to the Vercel project's **Production**, **Preview**,
+   and **Development** environments as needed. Do not expose it with a
+   `NEXT_PUBLIC_` prefix.
+3. Apply migrations against the intended database before deploying:
 
-```sh
-pnpm dev:server
-```
+   ```sh
+   DATABASE_URL='postgresql://…' pnpm db:migrate
+   ```
 
-The health endpoint is `http://localhost:2567/health`. For a built server:
+4. Import the repository into Vercel and set the project root directory to
+   `apps/web`. Keep the pnpm workspace lockfile at the repository root. Deploy
+   after setting `DATABASE_URL`; the web app and its `/api` route handlers run
+   as Vercel functions.
 
-```sh
-pnpm build
-pnpm --filter @game-hub/server start
-```
+`pnpm db:generate` creates a migration from schema changes. Review and commit the
+generated SQL, then run `pnpm db:migrate` locally and in the deployment
+database. The checked-in initial migration is under
+[`apps/web/drizzle`](./apps/web/drizzle).
 
-## Run the web app
+## Database and API
 
-Copy `apps/web/.env.example` to `apps/web/.env.local`, then start the server and
-web app in separate terminals:
+The `rooms` table stores game-independent room metadata, JSON configuration and
+state, a monotonically increasing state version, current turn and deadline.
+`players` stores seats, nicknames, hashed seat tokens and last activity. The
+schema also includes capacity, turn duration, timeout streak and winner fields
+needed for the room lifecycle.
 
-```sh
-pnpm dev:server
-pnpm dev:web
-```
+| Method | Route                             | Purpose                                                        |
+| ------ | --------------------------------- | -------------------------------------------------------------- |
+| `POST` | `/api/rooms`                      | Create a room and its host seat                                |
+| `POST` | `/api/rooms/[code]/join`          | Join by code/room id or resume with a seat token               |
+| `POST` | `/api/rooms/[code]/start`         | Start as host                                                  |
+| `POST` | `/api/rooms/[code]/move`          | Validate and apply a move                                      |
+| `POST` | `/api/rooms/[code]/rematch`       | Reset a finished room as host                                  |
+| `POST` | `/api/rooms/[code]/leave`         | Leave or relinquish a seat                                     |
+| `GET`  | `/api/rooms/[code]?since=version` | Read state; return `304` when state and presence are unchanged |
+| `GET`  | `/api/lobby`                      | List open public rooms and recently active nicknames           |
 
-Open `http://localhost:3000`. To test from a phone on the same Wi-Fi, find the
-computer's LAN IPv4 address and set `NEXT_PUBLIC_SERVER_URL` in
-`apps/web/.env.local` to `http://<LAN-IP>:2567`. Add the web origin
-`http://<LAN-IP>:3000` to `CORS_ALLOWED_ORIGINS` in `apps/server/.env`, and run
-the web app with `pnpm --filter @game-hub/web dev -- --hostname 0.0.0.0`.
-Restart both apps after changing these values. Plain HTTP works for gameplay on
-a LAN; browser PWA installation and service workers require HTTPS on phones
-(except localhost), so use a trusted HTTPS setup for install/offline testing.
+Clients receive a random seat token once and send it in `x-seat-token` on later
+requests. Only its hash is stored. Moves are validated by the registered engine
+definition, and updates use a version compare-and-swap; conflicts return `409`
+with the newest snapshot. Expired turns are reconciled lazily on room reads and
+writes. Empty waiting rooms are cleaned up after an hour and finished rooms
+after 24 hours when the lobby is queried.
 
-Create a public room with `POST /rooms`, passing `{ "gameId": "wall-rush",
-"isPublic": true }`. The response contains a room id and five-character code.
-Resolve a code using `GET /rooms/code/:code`; clients then connect to the
-`game` room by id with `{ "nickname": "Guest" }`. Join the `lobby` room to
-receive live public-room and online-player updates.
+The rate limiter is an in-memory per-instance best effort. It keeps routine
+traffic cheap but does not coordinate limits across Vercel instances or survive
+cold starts; it is not a substitute for a distributed abuse-prevention service.
+Seat tokens provide guest seat continuity, not user authentication.
 
-## Play a four-bot game
+## Polling and free-tier expectations
 
-Build once, start the server, then run one command in each of four terminals.
-The first bot creates the room and starts when all four seats are filled; copy
-its printed code to the other three commands.
+Visible open rooms poll every 2.5 seconds; hidden tabs and finished rooms poll
+every 8 seconds, and offline tabs pause until connectivity returns. The client
+constants are `VISIBLE_POLL_MS` and `BACKGROUND_POLL_MS` in
+[`useGameConnection`](./apps/web/hooks/useGameConnection.ts). Increase them to
+reduce database and function usage, for example to 5,000 ms and 15,000 ms for
+lower-activity rooms.
 
-```sh
-pnpm build
-pnpm --filter @game-hub/server bot -- --create --players 4 --nickname Bot1
-pnpm --filter @game-hub/server bot -- --code ABCDE --nickname Bot2
-pnpm --filter @game-hub/server bot -- --code ABCDE --nickname Bot3
-pnpm --filter @game-hub/server bot -- --code ABCDE --nickname Bot4
-```
+At 15 continuously active clients, a 2.5-second interval is about 360 room
+polls per minute (21,600 per hour), before lobby refreshes and game actions.
+This is intended for small, occasional friend games; it is not a promise that
+continuous play will fit any provider's free allowance. Check the current Neon
+and Vercel quotas and usage dashboards, and increase polling intervals if needed.
+The optional push adapter is not enabled; polling remains the sole update
+transport.
 
-Replace `ABCDE` with the code printed by Bot1. The sample bot currently chooses
-random legal WallRush moves; game rooms themselves remain game-agnostic.
+## Phone testing on the same Wi-Fi
 
-## Message protocol
+Run `pnpm dev:web`, find the computer's LAN IPv4 address, and open
+`http://<LAN-IP>:3000` on the phone. No separate game-server URL or CORS setting
+is needed because the app and API share the same origin. Plain HTTP is suitable
+for gameplay testing on a local network, but service workers and PWA
+installation generally require HTTPS on phones; use a trusted HTTPS tunnel or
+deployment for install/offline testing.
 
-| Direction       | Name       | Payload                                                          |
-| --------------- | ---------- | ---------------------------------------------------------------- |
-| Client → server | `move`     | `{ move: Move }`                                                 |
-| Client → server | `start`    | `{}`; host only                                                  |
-| Client → server | `rematch`  | `{}`; host only, after game over                                 |
-| Client → server | `leave`    | `{}`                                                             |
-| Client → server | `sync`     | `{}`; request the latest full state after listeners are attached |
-| Server → client | `state`    | `{ version, state, currentPlayer, players, status, deadline }`   |
-| Server → client | `error`    | `{ reason }`                                                     |
-| Server → client | `gameOver` | `{ winner }`                                                     |
-| Server → lobby  | `lobby`    | `{ rooms, onlinePlayers }`                                       |
+## Known limitations
 
-Client messages and room-creation options are validated with Zod. Game state
-and move payloads are passed through the registered `GameDefinition`; no
-game-specific rules live in the server.
-
-The web app uses Serwist for the service worker. It is selected over
-`next-pwa` because it is actively maintained and has a Next.js App Router /
-Turbopack integration. API fetches and WebSocket traffic are not cached.
+- Guest nicknames and seat tokens are not account authentication.
+- Presence and room updates use polling; there is no realtime push service.
+- Rate limiting is best effort per function instance.
+- Timer reconciliation, room cleanup and presence updates are lazy and happen
+  when API requests arrive; there is no background worker.
+- There is no match history, persistent profile, or second game yet.
