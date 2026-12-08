@@ -93,20 +93,37 @@ Seat tokens provide guest seat continuity, not user authentication.
 
 ## Polling and free-tier expectations
 
-Visible open rooms poll every 2.5 seconds; hidden tabs and finished rooms poll
-every 8 seconds, and offline tabs pause until connectivity returns. The client
-constants are `VISIBLE_POLL_MS` and `BACKGROUND_POLL_MS` in
-[`useGameConnection`](./apps/web/hooks/useGameConnection.ts). Increase them to
-reduce database and function usage, for example to 5,000 ms and 15,000 ms for
-lower-activity rooms.
+The lobby polls every 4 seconds; waiting rooms every 2 seconds. While playing,
+the current player polls every 3 seconds and other players every second. Hidden
+tabs and finished rooms poll every 8 seconds, and offline tabs pause until
+connectivity returns. If optional Pusher updates are connected, polling falls
+back to every 5 seconds while push events trigger immediate refetches. These
+intervals are in `useGameConnection`; increase them to reduce database and
+function usage.
 
-At 15 continuously active clients, a 2.5-second interval is about 360 room
-polls per minute (21,600 per hour), before lobby refreshes and game actions.
+At 15 continuously active clients, a 1-second interval is about 900 room polls
+per minute (54,000 per hour), before lobby refreshes and game actions. A
+3-second current-player interval is about 300 per minute for 15 players all on
+their turns. The intervals adapt by state and tab visibility.
 This is intended for small, occasional friend games; it is not a promise that
 continuous play will fit any provider's free allowance. Check the current Neon
 and Vercel quotas and usage dashboards, and increase polling intervals if needed.
-The optional push adapter is not enabled; polling remains the sole update
-transport.
+
+### Optional Pusher Channels
+
+Polling works without a push provider. To enable Pusher, create a Channels app
+and set `PUSHER_APP_ID`, `PUSHER_KEY`, `PUSHER_SECRET`, and `PUSHER_CLUSTER` on
+the server, plus the matching `NEXT_PUBLIC_PUSHER_KEY` and
+`NEXT_PUBLIC_PUSHER_CLUSTER` in the web build environment. Set the public
+variables in Vercel before building. All six values are required; otherwise
+the server uses a no-op notifier and the browser stays on adaptive polling.
+
+The client listens on a public `room-<code>` channel. Events contain only the
+new version number (never game state or seat tokens); the client immediately
+refetches through the authenticated room API. Polling remains enabled as a
+fallback. Pusher's free allowance and limits can change, so check the current
+Channels pricing page and usage dashboard before enabling it broadly. This
+optional transport may add provider usage and is not required for local play.
 
 ## Phone testing on the same Wi-Fi
 
