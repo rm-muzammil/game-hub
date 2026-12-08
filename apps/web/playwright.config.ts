@@ -18,7 +18,8 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: "pnpm exec next dev --hostname 127.0.0.1 --port 3001",
+    command:
+      "NEXT_BUILD_DIR=.next-playwright pnpm exec next dev --hostname 127.0.0.1 --port 3001",
     url: webOrigin,
     reuseExistingServer: false,
     timeout: 120_000,

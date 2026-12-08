@@ -18,6 +18,9 @@ interface GameRoomShellProps {
   readonly mySessionId: string | null;
   readonly roomCode: string;
   readonly error: string | null;
+  readonly moveNotice: string | null;
+  readonly movePending: boolean;
+  readonly pendingMove: unknown;
   readonly connectionStatus: string;
   readonly winner: number | null;
   readonly onMove: GameRendererProps["onMove"];
@@ -158,6 +161,9 @@ export function GameRoomShell({
   mySessionId,
   roomCode,
   error,
+  moveNotice,
+  movePending,
+  pendingMove,
   connectionStatus,
   winner,
   onMove,
@@ -216,6 +222,15 @@ export function GameRoomShell({
           role="alert"
         >
           {error}
+        </div>
+      )}
+      {moveNotice !== null && (
+        <div
+          className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-cyan-200/30 bg-slate-950/95 px-4 py-3 text-sm font-semibold text-cyan-100 shadow-xl"
+          role="status"
+          aria-live="polite"
+        >
+          {moveNotice}
         </div>
       )}
 
@@ -322,6 +337,8 @@ export function GameRoomShell({
               state={message.state}
               mySeat={myPlayer?.seat ?? 0}
               isMyTurn={isMyTurn}
+              isMovePending={movePending}
+              pendingMove={pendingMove}
               onMove={onMove}
             />
           ) : (

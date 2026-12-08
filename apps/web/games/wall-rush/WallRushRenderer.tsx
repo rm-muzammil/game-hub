@@ -118,10 +118,27 @@ function wallReason(result: ReturnType<typeof wallPlacementResult>): string {
   return result.ok ? "" : shortWallReason(result.reason);
 }
 
+function isPendingWall(value: unknown, wall: SelectedWall): boolean {
+  if (value === null || typeof value !== "object" || !("type" in value)) {
+    return false;
+  }
+  return (
+    value.type === "wall" &&
+    "row" in value &&
+    value.row === wall.row &&
+    "col" in value &&
+    value.col === wall.col &&
+    "orientation" in value &&
+    value.orientation === wall.orientation
+  );
+}
+
 export function WallRushRenderer({
   state: rawState,
   mySeat,
   isMyTurn,
+  isMovePending = false,
+  pendingMove,
   onMove,
 }: GameRendererProps) {
   const state = isWallRushState(rawState) ? rawState : null;
@@ -171,7 +188,8 @@ export function WallRushRenderer({
   const viewSize = boardViewSize(boardSize);
   const extent = boardExtent(boardSize);
   const rotation = rotationForSeat(mySeat, gameState.players.length);
-  const legalMoves = isMyTurn ? getLegalPawnMoves(gameState, mySeat) : [];
+  const canAct = isMyTurn && !isMovePending;
+  const legalMoves = canAct ? getLegalPawnMoves(gameState, mySeat) : [];
   const selectedWallResult =
     selectedWall === null
       ? null
@@ -220,7 +238,7 @@ export function WallRushRenderer({
   }
 
   function confirmWall(): void {
-    if (selectedWall !== null && selectedWallResult?.ok === true && isMyTurn) {
+    if (selectedWall !== null && selectedWallResult?.ok === true && canAct) {
       const move: WallRushMove = { type: "wall", ...selectedWall };
       onMove(move);
       setSelectedWall(null);
@@ -290,7 +308,7 @@ export function WallRushRenderer({
   }
 
   function updateDrag(event: PointerEvent<HTMLButtonElement>): void {
-    if (dragPointerId.current !== event.pointerId || !isMyTurn) {
+    if (dragPointerId.current !== event.pointerId || !canAct) {
       return;
     }
     const point = pointerBoardPoint(event);
@@ -299,7 +317,7 @@ export function WallRushRenderer({
   }
 
   function startDrag(event: PointerEvent<HTMLButtonElement>): void {
-    if (!isMyTurn || myWalls < 1) {
+    if (!canAct || myWalls < 1) {
       return;
     }
     event.preventDefault();
@@ -367,7 +385,7 @@ export function WallRushRenderer({
                 : "text-slate-300 hover:bg-slate-800"
             }`}
             aria-pressed={mode === "move"}
-            disabled={!isMyTurn}
+            disabled={!canAct}
             onClick={() => chooseMode("move")}
           >
             Move
@@ -380,7 +398,7 @@ export function WallRushRenderer({
                 : "text-slate-300 hover:bg-slate-800"
             }`}
             aria-pressed={mode === "wall"}
-            disabled={!isMyTurn || myWalls === 0}
+            disabled={!canAct || myWalls === 0}
             onClick={() => chooseMode("wall")}
           >
             Wall
@@ -402,7 +420,7 @@ export function WallRushRenderer({
                     : "text-slate-300 hover:bg-slate-800"
                 }`}
                 aria-pressed={orientation === value}
-                disabled={!isMyTurn}
+                disabled={!canAct}
                 onClick={() => setViewOrientation(value)}
               >
                 {value}
@@ -411,6 +429,15 @@ export function WallRushRenderer({
           </div>
         )}
       </div>
+      {isMovePending && (
+        <p
+          className="mb-2 text-right text-xs font-semibold text-cyan-100/70"
+          role="status"
+          aria-live="polite"
+        >
+          Sending move…
+        </p>
+      )}
 
       <div className="flex flex-col items-center gap-3 md:flex-row md:items-end md:justify-center md:gap-4">
         <div className="w-full max-w-[620px] overflow-hidden rounded-2xl border border-white/10 bg-slate-900 p-1 shadow-2xl shadow-black/30 sm:p-2">
@@ -478,6 +505,9 @@ export function WallRushRenderer({
                   fill={
                     index === gameState.walls.length - 1 ? "#c4b5fd" : "#7c6db1"
                   }
+                  opacity={
+                    isMovePending && isPendingWall(pendingMove, wall) ? 0.55 : 1
+                  }
                 />
               );
             })}
@@ -539,7 +569,7 @@ export function WallRushRenderer({
               })}
 
             {mode === "wall" &&
-              isMyTurn &&
+              canAct &&
               Array.from({ length: boardSize - 1 }, (_, row) =>
                 Array.from({ length: boardSize - 1 }, (_, col) => {
                   const viewCandidate = { row, col, orientation };
@@ -632,7 +662,7 @@ export function WallRushRenderer({
                     stroke="#f8fafc"
                     strokeWidth="3"
                     strokeDasharray="5 6"
-                    opacity="0.8"
+                    opacity={isMovePending ? 0.4 : 0.8}
                     pointerEvents="none"
                   />
                 );
@@ -685,9 +715,9 @@ export function WallRushRenderer({
             type="button"
             aria-label={`Drag a wall onto the board. ${myWalls} remaining`}
             title="Drag onto the board, or click for keyboard placement"
-            disabled={!isMyTurn || myWalls < 1}
+            disabled={!canAct || myWalls < 1}
             onClick={() => {
-              if (isMyTurn && myWalls > 0) {
+              if (canAct && myWalls > 0) {
                 setMode("wall");
                 setWallHint("Choose a wall slot, then confirm or cancel.");
               }
@@ -757,7 +787,7 @@ export function WallRushRenderer({
               <button
                 type="button"
                 className="min-h-10 rounded-lg bg-cyan-300 px-3 py-2 text-sm font-bold text-slate-950 hover:bg-cyan-200 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-100"
-                disabled={!isMyTurn || selectedWallResult?.ok !== true}
+                disabled={!canAct || selectedWallResult?.ok !== true}
                 onClick={confirmWall}
               >
                 Confirm placement

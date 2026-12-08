@@ -187,6 +187,9 @@ export default function RoomPage() {
       mySessionId={connection.sessionId}
       roomCode={roomCode}
       error={connection.error}
+      moveNotice={connection.moveNotice}
+      movePending={connection.movePending}
+      pendingMove={connection.pendingMove}
       connectionStatus={connection.connectionStatus}
       winner={connection.winner}
       onMove={connection.sendMove}

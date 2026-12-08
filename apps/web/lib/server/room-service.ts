@@ -1,7 +1,7 @@
 import "server-only";
 
 import { getGame } from "@game-hub/engine";
-import { and, asc, count, eq, gt, lt, notExists, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, lt, notExists, or, sql } from "drizzle-orm";
 import type { AppDatabase } from "./db";
 import { rooms, players } from "./schema";
 import { checkRateLimit } from "./rate-limit";
@@ -15,6 +15,7 @@ import {
   versionBodySchema,
 } from "./validation";
 import { createRoomCode, createSeatToken, hashSeatToken } from "./tokens";
+import { publishRoomUpdate } from "./realtime-notifier";
 
 const PLAYER_ACTIVE_MS = 15_000;
 const TIMEOUT_FORFEIT_STREAK = 3;
@@ -108,6 +109,86 @@ async function route(operation: () => Promise<Response>): Promise<Response> {
   }
 }
 
+interface QueryMetrics {
+  queries: number;
+  databaseMs: number;
+}
+
+function instrumentDatabase<T extends object>(
+  database: T,
+  metrics: QueryMetrics,
+  cache = new WeakMap<object, object>(),
+): T {
+  const cached = cache.get(database);
+  if (cached !== undefined) {
+    return cached as T;
+  }
+  const proxy = new Proxy(database, {
+    get(target, property, receiver) {
+      const value: unknown = Reflect.get(target, property, receiver);
+      if (typeof value !== "function") {
+        return value;
+      }
+      if (property === "then") {
+        return (...args: unknown[]) => {
+          metrics.queries += 1;
+          const startedAt = performance.now();
+          return Promise.resolve(Reflect.apply(value, target, args)).finally(
+            () => {
+              metrics.databaseMs += performance.now() - startedAt;
+            },
+          );
+        };
+      }
+      return (...args: unknown[]) =>
+        instrumentResult(Reflect.apply(value, target, args), metrics, cache);
+    },
+  });
+  cache.set(database, proxy);
+  return proxy;
+}
+
+function instrumentResult<T>(
+  value: T,
+  metrics: QueryMetrics,
+  cache: WeakMap<object, object>,
+): T {
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    value instanceof Date ||
+    value instanceof Response
+  ) {
+    return value;
+  }
+  return instrumentDatabase(value, metrics, cache);
+}
+
+function timedRoute(
+  database: AppDatabase,
+  operation: (database: AppDatabase) => Promise<Response>,
+): Promise<Response> {
+  const metrics: QueryMetrics = { queries: 0, databaseMs: 0 };
+  const startedAt = performance.now();
+  return route(() => operation(instrumentDatabase(database, metrics))).then(
+    (response) => {
+      const headers = new Headers(response.headers);
+      headers.set(
+        "server-timing",
+        `db;dur=${metrics.databaseMs.toFixed(2)}, total;dur=${(
+          performance.now() - startedAt
+        ).toFixed(2)}`,
+      );
+      headers.set("x-db-query-count", String(metrics.queries));
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+    },
+  );
+}
+
 function rateLimitResponse(): Response {
   return Response.json(
     { error: "Rate limit exceeded. Please wait before trying again." },
@@ -143,6 +224,75 @@ async function readRoom(db: AppDatabase, code: string): Promise<RoomRow> {
     throw new ApiError("Room not found.", 404);
   }
   return room;
+}
+
+async function readRoomAndPlayers(
+  db: AppDatabase,
+  code: string,
+  tokenHash: string,
+): Promise<{ readonly room: RoomRow; readonly players: PlayerRow[] }> {
+  const identifier = roomCode(code);
+  const condition =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      identifier,
+    )
+      ? eq(rooms.id, identifier)
+      : eq(rooms.code, identifier);
+  const matchedRoom = db
+    .$with("matched_room")
+    .as(db.select({ id: rooms.id }).from(rooms).where(condition).limit(1));
+  const heartbeat = db.$with("heartbeat").as(
+    db
+      .update(players)
+      .set({ lastSeen: sql`now()` })
+      .where(
+        and(
+          eq(players.roomId, sql`(select id from matched_room)`),
+          eq(players.tokenHash, tokenHash),
+          lt(players.lastSeen, sql`now() - interval '5 seconds'`),
+        ),
+      )
+      .returning({
+        roomId: players.roomId,
+        seat: players.seat,
+        lastSeen: players.lastSeen,
+      }),
+  );
+  const rows = await db
+    .with(matchedRoom, heartbeat)
+    .select({
+      room: rooms,
+      player: players,
+      refreshedLastSeen: heartbeat.lastSeen,
+    })
+    .from(rooms)
+    .leftJoin(players, eq(players.roomId, rooms.id))
+    .leftJoin(
+      heartbeat,
+      and(
+        eq(heartbeat.roomId, players.roomId),
+        eq(heartbeat.seat, players.seat),
+      ),
+    )
+    .where(condition)
+    .orderBy(asc(players.seat));
+  const first = rows[0];
+  if (first === undefined) {
+    throw new ApiError("Room not found.", 404);
+  }
+  return {
+    room: first.room,
+    players: rows.flatMap((row) =>
+      row.player === null
+        ? []
+        : [
+            {
+              ...row.player,
+              lastSeen: row.refreshedLastSeen ?? row.player.lastSeen,
+            },
+          ],
+    ),
+  };
 }
 
 async function readPlayers(
@@ -266,7 +416,11 @@ async function commitTimeout(db: AppDatabase, room: RoomRow): Promise<boolean> {
     })
     .where(and(eq(rooms.id, room.id), eq(rooms.version, room.version)))
     .returning({ id: rooms.id });
-  return updated !== undefined;
+  if (updated === undefined) {
+    return false;
+  }
+  await publishRoomUpdate(room.code, room.version + 1);
+  return true;
 }
 
 async function reconcileExpiredTurn(
@@ -306,26 +460,39 @@ async function authorizedSnapshot(
   db: AppDatabase,
   request: Request,
   code: string,
-): Promise<{ room: RoomRow; player: PlayerRow; snapshot: RoomSnapshot }> {
+): Promise<{
+  room: RoomRow;
+  player: PlayerRow;
+  roomPlayers: PlayerRow[];
+  snapshot: RoomSnapshot;
+}> {
   const token = getToken(request);
   if (!checkRateLimit(request, hashSeatToken(token))) {
     throw new ApiError("Rate limit exceeded.", 429);
   }
-  let room = await readRoom(db, code);
-  const player = await authorize(db, room, token);
-  room = await reconcileExpiredTurn(db, room);
-  await db
-    .update(players)
-    .set({ lastSeen: new Date() })
-    .where(
-      and(
-        eq(players.roomId, room.id),
-        eq(players.seat, player.seat),
-        lt(players.lastSeen, new Date(Date.now() - 5_000)),
-      ),
-    );
-  const latestPlayers = await readPlayers(db, room.id);
-  return { room, player, snapshot: toSnapshot(room, latestPlayers) };
+  const tokenHash = hashSeatToken(token);
+  const initial = await readRoomAndPlayers(db, code, tokenHash);
+  let room = initial.room;
+  const roomPlayers = initial.players;
+  const player = roomPlayers.find(
+    (candidate) => candidate.tokenHash === tokenHash,
+  );
+  if (player === undefined) {
+    throw new ApiError("Seat token is invalid.", 401);
+  }
+  if (
+    room.status === "playing" &&
+    room.deadline !== null &&
+    room.deadline.getTime() <= Date.now()
+  ) {
+    room = await reconcileExpiredTurn(db, room);
+  }
+  return {
+    room,
+    player,
+    roomPlayers,
+    snapshot: toSnapshot(room, roomPlayers),
+  };
 }
 
 async function stateConflict(
@@ -473,7 +640,9 @@ async function startFullMatchmadeRoom(
       )
       .returning({ id: rooms.id });
     if (started !== undefined) {
-      return readRoom(db, room.id);
+      const updatedRoom = await readRoom(db, room.id);
+      await publishRoomUpdate(updatedRoom.code, updatedRoom.version);
+      return updatedRoom;
     }
   }
   throw new ApiError("Could not start the full room; retry matchmaking.", 409);
@@ -607,6 +776,9 @@ export function matchmakeRoom(
           continue;
         }
         const room = await startFullMatchmadeRoom(db, row.room_id);
+        if (room.status === "waiting") {
+          await publishRoomUpdate(room.code, room.version);
+        }
         return Response.json(
           {
             room: toSnapshot(room, await readPlayers(db, room.id)),
@@ -662,6 +834,8 @@ export function joinRoom(
         .where(and(eq(players.roomId, room.id), eq(players.seat, player.seat)));
       if (room.autoStart) {
         room = await startFullMatchmadeRoom(db, room.id);
+      } else {
+        await publishRoomUpdate(room.code, room.version);
       }
       return Response.json({
         room: toSnapshot(room, await readPlayers(db, room.id)),
@@ -723,6 +897,8 @@ export function joinRoom(
     room = await readRoom(db, room.code);
     if (room.autoStart) {
       room = await startFullMatchmadeRoom(db, room.id);
+    } else {
+      await publishRoomUpdate(room.code, room.version);
     }
     return Response.json(
       {
@@ -740,7 +916,7 @@ export function getRoom(
   db: AppDatabase,
   code: string,
 ): Promise<Response> {
-  return route(async () => {
+  return timedRoute(db, async (db) => {
     const { room, snapshot } = await authorizedSnapshot(db, request, code);
     const sinceRaw = new URL(request.url).searchParams.get("since");
     const since = sinceRaw === null ? null : Number(sinceRaw);
@@ -779,7 +955,7 @@ export function getRoom(
 }
 
 export function getLobby(request: Request, db: AppDatabase): Promise<Response> {
-  return route(async () => {
+  return timedRoute(db, async (db) => {
     if (!checkRateLimit(request)) {
       return rateLimitResponse();
     }
@@ -805,46 +981,72 @@ export function getLobby(request: Request, db: AppDatabase): Promise<Response> {
         ),
       ),
     );
-    const [activeResult] = await db
-      .select({ value: count() })
-      .from(players)
-      .where(gt(players.lastSeen, new Date(now.getTime() - PLAYER_ACTIVE_MS)));
     const activePlayers = await db
       .select({ nickname: players.nickname })
       .from(players)
       .where(gt(players.lastSeen, new Date(now.getTime() - PLAYER_ACTIVE_MS)));
-    const openRooms = await db
+    const listingRows = await db
       .select({
         id: rooms.id,
         code: rooms.code,
         gameId: rooms.gameId,
         maxPlayers: rooms.maxPlayers,
         hostSeat: rooms.hostSeat,
-        updatedAt: rooms.updatedAt,
+        seat: players.seat,
+        nickname: players.nickname,
       })
       .from(rooms)
+      .leftJoin(players, eq(players.roomId, rooms.id))
       .where(and(eq(rooms.isPublic, true), eq(rooms.status, "waiting")))
-      .orderBy(asc(rooms.createdAt));
-    const result = await Promise.all(
-      openRooms.map(async (room) => {
-        const roomPlayers = await readPlayers(db, room.id);
-        return {
-          id: room.id,
-          code: room.code,
-          gameId: room.gameId,
-          maxPlayers: room.maxPlayers,
-          hostName:
-            roomPlayers.find((player) => player.seat === room.hostSeat)
-              ?.nickname ?? "Waiting for host",
-          players: roomPlayers.length,
-          status: "waiting" as const,
+      .orderBy(asc(rooms.createdAt), asc(players.seat));
+    const roomsById = new Map<
+      string,
+      {
+        id: string;
+        code: string;
+        gameId: string;
+        maxPlayers: number;
+        hostSeat: number | null;
+        hostName: string | null;
+        players: number;
+      }
+    >();
+    for (const row of listingRows) {
+      let listing = roomsById.get(row.id);
+      if (listing === undefined) {
+        listing = {
+          id: row.id,
+          code: row.code,
+          gameId: row.gameId,
+          maxPlayers: row.maxPlayers,
+          hostSeat: row.hostSeat,
+          hostName: null,
+          players: 0,
         };
-      }),
-    );
+        roomsById.set(row.id, listing);
+      }
+      if (row.seat !== null) {
+        listing.players += 1;
+        if (row.seat === row.hostSeat) {
+          listing.hostName = row.nickname;
+        }
+      }
+    }
+    const openRooms = [...roomsById.values()]
+      .filter((listing) => listing.players < listing.maxPlayers)
+      .map((listing) => ({
+        id: listing.id,
+        code: listing.code,
+        gameId: listing.gameId,
+        maxPlayers: listing.maxPlayers,
+        hostName: listing.hostName ?? "Waiting for host",
+        players: listing.players,
+        status: "waiting" as const,
+      }));
     return Response.json(
       {
-        rooms: result.filter((room) => room.players < room.maxPlayers),
-        onlinePlayers: activeResult?.value ?? 0,
+        rooms: openRooms,
+        onlinePlayers: activePlayers.length,
         recentPlayers: [
           ...new Set(activePlayers.map((player) => player.nickname)),
         ],
@@ -916,6 +1118,7 @@ export function startRoom(
       return stateConflict(db, await readRoom(db, room.code));
     }
     const latest = await readRoom(db, room.code);
+    await publishRoomUpdate(latest.code, latest.version);
     return Response.json(toSnapshot(latest, await readPlayers(db, room.id)));
   });
 }
@@ -925,8 +1128,12 @@ export function moveRoom(
   db: AppDatabase,
   code: string,
 ): Promise<Response> {
-  return route(async () => {
-    const { room, player } = await authorizedSnapshot(db, request, code);
+  return timedRoute(db, async (db) => {
+    const { room, player, roomPlayers } = await authorizedSnapshot(
+      db,
+      request,
+      code,
+    );
     const parsed = await parseJson(request, moveBodySchema);
     if (!parsed.success) {
       return parsed.response;
@@ -973,12 +1180,12 @@ export function moveRoom(
         updatedAt: new Date(),
       })
       .where(and(eq(rooms.id, room.id), eq(rooms.version, room.version)))
-      .returning({ id: rooms.id });
+      .returning();
     if (updated === undefined) {
       return stateConflict(db, await readRoom(db, room.code));
     }
-    const latest = await readRoom(db, room.code);
-    return Response.json(toSnapshot(latest, await readPlayers(db, room.id)));
+    await publishRoomUpdate(updated.code, updated.version);
+    return Response.json(toSnapshot(updated, roomPlayers));
   });
 }
 
@@ -1038,6 +1245,7 @@ export function rematchRoom(
       return stateConflict(db, await readRoom(db, room.code));
     }
     const latest = await readRoom(db, room.code);
+    await publishRoomUpdate(latest.code, latest.version);
     return Response.json(toSnapshot(latest, await readPlayers(db, room.id)));
   });
 }
@@ -1117,6 +1325,7 @@ export function leaveRoom(
         return stateConflict(db, await readRoom(db, room.code));
       }
     }
+    await publishRoomUpdate(room.code, room.version + 1);
     return Response.json({ status: "left" });
   });
 }

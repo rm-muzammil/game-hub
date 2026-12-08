@@ -8,6 +8,7 @@ export default tseslint.config(
       "**/node_modules/**",
       "**/coverage/**",
       "**/.next/**",
+      "**/.next-playwright/**",
     ],
   },
   js.configs.recommended,

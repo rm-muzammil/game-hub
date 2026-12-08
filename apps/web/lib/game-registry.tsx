@@ -6,6 +6,8 @@ export interface GameRendererProps {
   state: unknown;
   mySeat: number;
   isMyTurn: boolean;
+  isMovePending?: boolean;
+  pendingMove?: unknown;
   onMove: (move: unknown) => void;
 }
 

@@ -1,5 +1,7 @@
 "use client";
 
+import { getGame } from "@game-hub/engine";
+import Pusher from "pusher-js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   errorMessageSchema,
@@ -10,10 +12,15 @@ import {
   type LobbySnapshot,
   type RoomReference,
 } from "../lib/protocol";
+import { OptimisticRoomStore } from "../lib/optimistic-room-store";
 
 const ACTIVE_ROOM_KEY = "game-hub-active-room";
-const VISIBLE_POLL_MS = 2_500;
+const LOBBY_POLL_MS = 4_000;
+const WAITING_POLL_MS = 2_000;
+const MY_TURN_POLL_MS = 3_000;
+const OTHER_TURN_POLL_MS = 1_000;
 const BACKGROUND_POLL_MS = 8_000;
+const PUSH_FALLBACK_POLL_MS = 5_000;
 
 export type ConnectionStatus =
   "idle" | "connecting" | "connected" | "reconnecting" | "error";
@@ -131,9 +138,13 @@ export function useGameConnection(mode: "lobby" | "room") {
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [movePending, setMovePending] = useState(false);
+  const [moveNotice, setMoveNotice] = useState<string | null>(null);
+  const [pendingMove, setPendingMove] = useState<unknown>(null);
   const [reconnectFailed, setReconnectFailed] = useState(false);
   const [pollNow, setPollNow] = useState(0);
   const roomStateRef = useRef<GameStateMessage | null>(null);
+  const roomStoreRef = useRef(new OptimisticRoomStore());
   const roomIdentifierRef = useRef<string | null>(null);
   const seatTokenRef = useRef<string | null>(null);
   const runningRequestRef = useRef(false);
@@ -141,17 +152,106 @@ export function useGameConnection(mode: "lobby" | "room") {
   const mountedRef = useRef(true);
   const visibleRef = useRef(true);
   const onlineRef = useRef(true);
+  const roomPollRef = useRef<() => void>(() => undefined);
+  const rerunPollRef = useRef(false);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pushConnectedRef = useRef(false);
 
-  const applyRoom = useCallback((room: GameStateMessage) => {
+  useEffect(() => {
+    if (moveNotice === null) {
+      return;
+    }
+    const timer = setTimeout(() => setMoveNotice(null), 2_500);
+    return () => clearTimeout(timer);
+  }, [moveNotice]);
+
+  const publishVisibleRoom = useCallback((room: GameStateMessage | null) => {
     roomStateRef.current = room;
     setGameState(room);
-    setRoomReference(makeReference(room));
-    setGameId(room.gameId);
-    setWinner(room.winner);
-    if (room.status === "finished") {
+    if (room !== null) {
+      setRoomReference(makeReference(room));
+      setGameId(room.gameId);
       setWinner(room.winner);
     }
+    setMovePending(roomStoreRef.current.pending);
   }, []);
+
+  const applyRoom = useCallback(
+    (room: GameStateMessage): boolean => {
+      const applied = roomStoreRef.current.applyServer(room);
+      if (applied) {
+        publishVisibleRoom(roomStoreRef.current.current);
+      }
+      return applied;
+    },
+    [publishVisibleRoom],
+  );
+
+  const replaceRoom = useCallback(
+    (room: GameStateMessage) => {
+      roomStoreRef.current.reset(room);
+      publishVisibleRoom(room);
+    },
+    [publishVisibleRoom],
+  );
+
+  const triggerImmediateRoomPoll = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    roomPollRef.current();
+  }, []);
+
+  const roomCode = roomReference?.code ?? null;
+
+  useEffect(() => {
+    const key = process.env.NEXT_PUBLIC_PUSHER_KEY;
+    const cluster = process.env.NEXT_PUBLIC_PUSHER_CLUSTER;
+    if (mode !== "room" || roomCode === null || !key || !cluster) {
+      pushConnectedRef.current = false;
+      return;
+    }
+
+    let active = true;
+    const pusher = new Pusher(key, { cluster, forceTLS: true });
+    const channelName = `room-${roomCode}`;
+    const channel = pusher.subscribe(channelName);
+    const onSubscribed = () => {
+      if (active) {
+        pushConnectedRef.current = true;
+      }
+    };
+    const onSubscriptionError = () => {
+      if (active) {
+        pushConnectedRef.current = false;
+      }
+    };
+    const onRoomUpdated = (payload: unknown) => {
+      if (
+        payload !== null &&
+        typeof payload === "object" &&
+        "version" in payload &&
+        typeof payload.version === "number" &&
+        payload.version > (roomStoreRef.current.current?.version ?? -1)
+      ) {
+        triggerImmediateRoomPoll();
+      }
+    };
+    channel.bind("pusher:subscription_succeeded", onSubscribed);
+    channel.bind("pusher:subscription_error", onSubscriptionError);
+    channel.bind("room-updated", onRoomUpdated);
+
+    return () => {
+      active = false;
+      pushConnectedRef.current = false;
+      channel.unbind("pusher:subscription_succeeded", onSubscribed);
+      channel.unbind("pusher:subscription_error", onSubscriptionError);
+      channel.unbind("room-updated", onRoomUpdated);
+      pusher.unsubscribe(channelName);
+      pusher.disconnect();
+    };
+  }, [mode, roomCode, triggerImmediateRoomPoll]);
 
   const createRoom = useCallback(
     async (input: CreateRoomInput): Promise<RoomReference> => {
@@ -186,7 +286,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         setSessionId(`seat-${parsed.data.seat}`);
         roomIdentifierRef.current = parsed.data.room.code;
         storeRoom(parsed.data.room, parsed.data.seatToken, parsed.data.seat);
-        applyRoom(parsed.data.room);
+        replaceRoom(parsed.data.room);
         setConnectionStatus("connected");
         setPollNow(Date.now());
         return makeReference(parsed.data.room);
@@ -200,7 +300,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         throw createError;
       }
     },
-    [applyRoom],
+    [replaceRoom],
   );
 
   const quickPlay = useCallback(
@@ -230,7 +330,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         setSessionId(`seat-${parsed.data.seat}`);
         roomIdentifierRef.current = parsed.data.room.code;
         storeRoom(parsed.data.room, parsed.data.seatToken, parsed.data.seat);
-        applyRoom(parsed.data.room);
+        replaceRoom(parsed.data.room);
         setConnectionStatus("connected");
         setPollNow(Date.now());
         return makeReference(parsed.data.room);
@@ -244,7 +344,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         throw matchmakeError;
       }
     },
-    [applyRoom],
+    [replaceRoom],
   );
 
   const joinRoom = useCallback(
@@ -264,6 +364,11 @@ export function useGameConnection(mode: "lobby" | "room") {
       setError(null);
       setGameState(null);
       setWinner(null);
+      setMovePending(false);
+      setMoveNotice(null);
+      setPendingMove(null);
+      roomStoreRef.current.reset();
+      roomStateRef.current = null;
       setReconnectFailed(false);
 
       const endpoint = isRoomCode(codeOrId) ? codeOrId.toUpperCase() : codeOrId;
@@ -296,7 +401,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         setSessionId(`seat-${seat}`);
         roomIdentifierRef.current = parsed.data.room.code;
         storeRoom(parsed.data.room, token, seat);
-        applyRoom(parsed.data.room);
+        replaceRoom(parsed.data.room);
         setConnectionStatus("connected");
         setPollNow(Date.now());
         return makeReference(parsed.data.room);
@@ -308,7 +413,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         throw joinError;
       }
     },
-    [applyRoom],
+    [replaceRoom],
   );
 
   const leaveRoom = useCallback(async () => {
@@ -328,6 +433,7 @@ export function useGameConnection(mode: "lobby" | "room") {
     }
     removeStoredRoom();
     roomStateRef.current = null;
+    roomStoreRef.current.reset();
     roomIdentifierRef.current = null;
     seatTokenRef.current = null;
     setGameState(null);
@@ -335,6 +441,9 @@ export function useGameConnection(mode: "lobby" | "room") {
     setGameId(null);
     setSessionId(null);
     setWinner(null);
+    setMovePending(false);
+    setMoveNotice(null);
+    setPendingMove(null);
     setConnectionStatus("idle");
   }, []);
 
@@ -342,10 +451,26 @@ export function useGameConnection(mode: "lobby" | "room") {
     (move: unknown) => {
       const room = roomStateRef.current;
       const token = seatTokenRef.current;
-      if (room === null || token === null || operationRef.current) {
+      const seat = Number(sessionId?.replace("seat-", ""));
+      const game = room === null ? undefined : getGame(room.gameId);
+      if (
+        room === null ||
+        token === null ||
+        operationRef.current ||
+        !Number.isInteger(seat) ||
+        game === undefined
+      ) {
+        return;
+      }
+      const optimistic = roomStoreRef.current.beginMove(move, seat, game);
+      if (optimistic === null) {
         return;
       }
       operationRef.current = true;
+      publishVisibleRoom(optimistic);
+      setPendingMove(move);
+      setMoveNotice(null);
+      setError(null);
       void fetch(`/api/rooms/${encodeURIComponent(room.code)}/move`, {
         method: "POST",
         headers: {
@@ -358,40 +483,52 @@ export function useGameConnection(mode: "lobby" | "room") {
           if (response.status === 409) {
             const body: unknown = await response.json();
             const parsed = errorMessageSchema.safeParse(body);
-            if (parsed.success && parsed.data.latest !== undefined) {
-              applyRoom(parsed.data.latest);
-            }
-            if (parsed.success) {
-              setError(parsed.data.error);
-            }
+            roomStoreRef.current.rollback(
+              parsed.success ? parsed.data.latest : undefined,
+            );
+            publishVisibleRoom(roomStoreRef.current.current);
+            setPendingMove(null);
+            setMoveNotice("Out of sync, refreshed");
             return;
           }
           if (!response.ok) {
-            setError(await responseError(response));
+            const reason = await responseError(response);
+            roomStoreRef.current.rollback();
+            publishVisibleRoom(roomStoreRef.current.current);
+            setPendingMove(null);
+            setMoveNotice(`Move rejected: ${reason}`);
             return;
           }
           const parsed = gameStateMessageSchema.safeParse(
             await response.json(),
           );
           if (parsed.success) {
-            applyRoom(parsed.data);
+            roomStoreRef.current.reconcileOwnMove(parsed.data);
+            publishVisibleRoom(roomStoreRef.current.current);
+            setPendingMove(null);
             setError(null);
           } else {
-            setError("The server returned an invalid game state.");
+            roomStoreRef.current.rollback();
+            publishVisibleRoom(roomStoreRef.current.current);
+            setPendingMove(null);
+            setMoveNotice("Move rejected: the server response was invalid.");
           }
         })
         .catch((moveError: unknown) => {
-          setError(
-            moveError instanceof Error ? moveError.message : String(moveError),
-          );
+          roomStoreRef.current.rollback();
+          publishVisibleRoom(roomStoreRef.current.current);
+          setPendingMove(null);
+          const reason =
+            moveError instanceof Error ? moveError.message : String(moveError);
+          setMoveNotice(`Move rejected: ${reason}`);
           setConnectionStatus("reconnecting");
         })
         .finally(() => {
           operationRef.current = false;
-          setPollNow(Date.now());
+          triggerImmediateRoomPoll();
         });
     },
-    [applyRoom],
+    [publishVisibleRoom, sessionId, triggerImmediateRoomPoll],
   );
 
   const startGame = useCallback(() => {
@@ -485,26 +622,20 @@ export function useGameConnection(mode: "lobby" | "room") {
     mountedRef.current = true;
     const onVisibilityChange = () => {
       visibleRef.current = document.visibilityState === "visible";
-      if (visibleRef.current) {
-        setPollNow(Date.now());
-      }
     };
     const onOnline = () => {
       onlineRef.current = true;
       setConnectionStatus((current) =>
         current === "reconnecting" ? "connected" : current,
       );
-      setPollNow(Date.now());
     };
     const onOffline = () => {
       onlineRef.current = false;
       setConnectionStatus("reconnecting");
     };
-    const onFocus = () => setPollNow(Date.now());
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
-    window.addEventListener("focus", onFocus);
     onlineRef.current = navigator.onLine;
     visibleRef.current = document.visibilityState === "visible";
 
@@ -513,7 +644,6 @@ export function useGameConnection(mode: "lobby" | "room") {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
-      window.removeEventListener("focus", onFocus);
     };
   }, []);
 
@@ -521,10 +651,17 @@ export function useGameConnection(mode: "lobby" | "room") {
     if (mode === "lobby") {
       let active = true;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let running = false;
+      let rerun = false;
       const poll = async () => {
         if (!active || !onlineRef.current) {
           return;
         }
+        if (running) {
+          rerun = true;
+          return;
+        }
+        running = true;
         try {
           const response = await fetch("/api/lobby", {
             cache: "no-store",
@@ -551,11 +688,17 @@ export function useGameConnection(mode: "lobby" | "room") {
             );
           }
         } finally {
+          running = false;
           if (active) {
-            timer = setTimeout(
-              () => void poll(),
-              visibleRef.current ? VISIBLE_POLL_MS : BACKGROUND_POLL_MS,
-            );
+            if (rerun) {
+              rerun = false;
+              queueMicrotask(() => void poll());
+            } else {
+              timer = setTimeout(
+                () => void poll(),
+                visibleRef.current ? LOBBY_POLL_MS : BACKGROUND_POLL_MS,
+              );
+            }
           }
         }
       };
@@ -564,11 +707,27 @@ export function useGameConnection(mode: "lobby" | "room") {
         if (timer !== undefined) {
           clearTimeout(timer);
         }
+        rerun = true;
+        if (!running) {
+          rerun = false;
+        }
         void poll();
+      };
+      const onVisibilityChange = () => {
+        if (document.visibilityState === "visible") {
+          onResume();
+        } else {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+          if (!running) {
+            timer = setTimeout(() => void poll(), BACKGROUND_POLL_MS);
+          }
+        }
       };
       window.addEventListener("focus", onResume);
       window.addEventListener("online", onResume);
-      document.addEventListener("visibilitychange", onResume);
+      document.addEventListener("visibilitychange", onVisibilityChange);
       return () => {
         active = false;
         if (timer !== undefined) {
@@ -576,7 +735,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         }
         window.removeEventListener("focus", onResume);
         window.removeEventListener("online", onResume);
-        document.removeEventListener("visibilitychange", onResume);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
       };
     }
 
@@ -602,7 +761,7 @@ export function useGameConnection(mode: "lobby" | "room") {
         return;
       }
       if (runningRequestRef.current) {
-        timer = setTimeout(() => void poll(), 250);
+        rerunPollRef.current = true;
         return;
       }
       runningRequestRef.current = true;
@@ -645,7 +804,9 @@ export function useGameConnection(mode: "lobby" | "room") {
           if (active) {
             applyRoom(parsed.data);
             setConnectionStatus("connected");
-            setError(null);
+            if (!movePending) {
+              setError(null);
+            }
           }
         }
       } catch (pollError) {
@@ -657,38 +818,68 @@ export function useGameConnection(mode: "lobby" | "room") {
         }
       } finally {
         runningRequestRef.current = false;
-        if (active) {
-          const finished = roomStateRef.current?.status === "finished";
-          timer = setTimeout(
-            () => void poll(),
-            visibleRef.current && !finished
-              ? VISIBLE_POLL_MS
-              : BACKGROUND_POLL_MS,
-          );
+        if (rerunPollRef.current) {
+          rerunPollRef.current = false;
+          queueMicrotask(() => roomPollRef.current());
+        } else if (active) {
+          const latest = roomStoreRef.current.current;
+          const mySeat = Number(sessionId?.replace("seat-", ""));
+          const delay =
+            !visibleRef.current || latest?.status === "finished"
+              ? BACKGROUND_POLL_MS
+              : pushConnectedRef.current
+                ? PUSH_FALLBACK_POLL_MS
+                : latest?.status === "waiting"
+                  ? WAITING_POLL_MS
+                  : latest?.currentPlayer === mySeat
+                    ? MY_TURN_POLL_MS
+                    : OTHER_TURN_POLL_MS;
+          timer = setTimeout(() => void poll(), delay);
+          pollTimerRef.current = timer;
         }
       }
     };
-    void poll();
-    const onResume = () => {
+    roomPollRef.current = () => {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
-      setPollNow(Date.now());
+      if (runningRequestRef.current) {
+        rerunPollRef.current = true;
+        return;
+      }
       void poll();
+    };
+    void poll();
+    const onResume = () => {
+      roomPollRef.current();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        onResume();
+      } else {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+        if (!runningRequestRef.current) {
+          timer = setTimeout(() => void poll(), BACKGROUND_POLL_MS);
+          pollTimerRef.current = timer;
+        }
+      }
     };
     window.addEventListener("focus", onResume);
     window.addEventListener("online", onResume);
-    document.addEventListener("visibilitychange", onResume);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       active = false;
       if (timer !== undefined) {
         clearTimeout(timer);
       }
+      roomPollRef.current = () => undefined;
       window.removeEventListener("focus", onResume);
       window.removeEventListener("online", onResume);
-      document.removeEventListener("visibilitychange", onResume);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [applyRoom, mode, pollNow]);
+  }, [applyRoom, mode, movePending, pollNow, sessionId]);
 
   return {
     lobby,
@@ -698,6 +889,9 @@ export function useGameConnection(mode: "lobby" | "room") {
     roomReference,
     winner,
     error,
+    movePending,
+    moveNotice,
+    pendingMove,
     connectionStatus,
     reconnectFailed,
     createRoom,

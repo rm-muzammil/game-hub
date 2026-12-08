@@ -155,11 +155,21 @@ describe("serverless room route handlers", () => {
       roomContext(host.code),
     );
     expect(moved.status).toBe(200);
+    expect(moved.headers.get("x-db-query-count")).toBe("2");
+    expect(moved.headers.get("server-timing")).toMatch(/db;dur=.*total;dur=/);
     const updated = await json<{
       version: number;
+      currentPlayer: number;
+      deadline: number | null;
+      status: string;
       state: { players: { position: { row: number; col: number } }[] };
     }>(moved);
     expect(updated.version).toBe(3);
+    expect(updated).toMatchObject({
+      currentPlayer: 1,
+      status: "playing",
+    });
+    expect(updated.deadline).toEqual(expect.any(Number));
     expect(updated.state.players[0]?.position).toEqual({ row: 1, col: 4 });
   });
 
@@ -191,6 +201,7 @@ describe("serverless room route handlers", () => {
       }),
     );
     expect(response.status).toBe(200);
+    expect(response.headers.get("x-db-query-count")).toBe("3");
     await expect(json(response)).resolves.toMatchObject({
       onlinePlayers: 1,
       recentPlayers: ["Host"],
@@ -268,6 +279,7 @@ describe("serverless room route handlers", () => {
       }),
       roomContext(host.code),
     );
+    expect(afterHostLeave.headers.get("x-db-query-count")).toBe("1");
     await expect(json(afterHostLeave)).resolves.toMatchObject({
       hostSeat: 1,
       players: [{ seat: 1, host: true }],
@@ -369,6 +381,28 @@ describe("serverless room route handlers", () => {
       roomContext(host.code),
     );
     expect(wrongToken.status).toBe(401);
+
+    const snapshot = await getRoomHandler(
+      new Request(`http://localhost/api/rooms/${host.code}`, {
+        headers: { "x-seat-token": host.token },
+      }),
+      roomContext(host.code),
+    );
+    const room = await json<{ version: number; presenceVersion: number }>(
+      snapshot,
+    );
+    const unchanged = await getRoomHandler(
+      new Request(
+        `http://localhost/api/rooms/${host.code}?since=${room.version}&presence=${room.presenceVersion}`,
+        { headers: { "x-seat-token": host.token } },
+      ),
+      roomContext(host.code),
+    );
+    expect(unchanged.status).toBe(304);
+    expect(unchanged.headers.get("x-db-query-count")).toBe("1");
+    expect(unchanged.headers.get("server-timing")).toMatch(
+      /db;dur=.*total;dur=/,
+    );
   });
 
   it("applies expired turns lazily and forfeits after three consecutive timeouts", async () => {
